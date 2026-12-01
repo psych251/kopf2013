@@ -1231,14 +1231,9 @@ if (is.null(phase2) || is.null(phase2$trials)) {
 
 ## Discussion
 
-::: {.callout-tip icon=false}
-## Guidance
+&emsp;Phase 2 did not significantly differ from Phase 1; it did not replicate the significant difficulty x valence interaction in the original study. While the p-value for the rescue decreased from the Phase 1 replication (0.800 to 0.423), this was very minimal and nowhere near the significant threshold of 0.05 or the original study’s significant p-value of 0.016. As in the original and Phase 1 results, Phase 2 shows that as task difficulty increases, error rate generally increases. However, valence (and in the case of Phase 2, arousal too) did not significantly affect error rate on difficult tasks. In the key statistics table, it is evidence that the 90% CI for the rescue increases to [0.000, 0.077], as opposed to [0.000, 0.034] in Phase 1, so the precision of the estimated effect size from the ANOVA actually decreased. However, from the figure comparison between Phase 1 and Phase 2, it is evident that the precision of the estimated mean number of errors within each condition (in this case, the *individual condition* means), did increase (the SE error bars are tighter for Phase 2 across the board).
 
-Compare Phase 2 with Phase 1 and with the original, using the Key statistics table and the figure
-above. Did the precision improve as you expected? For a rescue, did addressing the plausible
-reasons recover the effect? For a scientific extension, what does the new condition show? End
-with what the two phases together say about the original finding.
-:::
+&emsp;In conclusion, the rescue extension still did not recover the effect in the original study, even when addressing plausible reasons by increasing the extremeness of the valence and arousal of stimuli, and adding feedback to the practice task and ensuring participants included in the analysis achieved a practice task accuracy presumably indicative of understanding the task enough to move on to the main analysis. I speculate that there are a number of reasons the original study did not replicate. Based on free-response feedback from participants at the end of the study, participants thought the task was very difficult. This was in part due to words flashing across the screen too quickly, lack of feedback in the main task, and inclusion of a 3-back task that really seems to challenge people’s working memory. We had to exclude 15 people from our analyses for never achieving 80% accuracy on the practice task, even with feedback, so some people never grasped the task. Achieving the same effect in an online sample would likely require a re-design of the entire task format and timing, which would stray too far to remain faithful to the original study. The ambiguity in the original research paper (described in Phase 1) could have also contributed. To end, Phase 1 and Phase 2 indicate that the original study is not replicable on Prolific.
 
 # Data and code availability
 
