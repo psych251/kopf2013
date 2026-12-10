@@ -44,6 +44,10 @@ exclusion rule, and the key comparison.
 ```{r}
 #| label: setup
 #| include: false
+# Packages used throughout the report:
+#   tidyverse - data wrangling (dplyr, tidyr, purrr), reading CSVs (readr), plotting (ggplot2)
+#   jsonlite  - parses the JSON-encoded survey responses (e.g., demographics) in trials.csv
+# afex (for the repeated-measures ANOVA) is called with afex:: below rather than loaded here.
 library(tidyverse)
 library(jsonlite)
 
@@ -62,6 +66,8 @@ experiment_id_phase2 <- "rescue_final"
 # Degrees of freedom are Greenhouse–Geisser corrected.
 # Analysed N = 30, reported in Materials and Methods: "1. Participants" (p. 2).
 
+# Stored in the same shape that interaction_test() returns for our own data, so the
+# original and replication results can be stacked into one table and compared directly.
 original <- tibble(
   N         = 30,
   statistic = 3.7,
@@ -99,6 +105,8 @@ original <- tibble(
 |Claude(Opus 5.5 Medium) | Implemented fixes from errors caught in agent review of first replication | Manually reviewed changes and tested experiment with fixes |
 |Claude(Opus 5.5 Medium) | Added code for upgrade: new Warriner et al. words as stimuli, added feedback and score report for practice task | Manually reviewed changes and tested experiment with fixes |
 |Claude(Opus 5.5 Medium) | Help with adding table to .qmd file to compare original, phase 1, and phase 2 results | Manually reviewed changes |
+|Claude(Opus 5.5 Medium) | Add comments to analysis code to explain better | Manually reviewed changes |
+|Claude(Opus 5.5 Medium) | Insert original study figure next to phase 1 and phase 2 results figures in Part 2 | Manually reviewed changes |
 
 I wrote all of the text in this report myself. AI tools were not used to write, rewrite or
 paraphrase it, and were not used to generate, alter, or impute any participant data. I take full
@@ -116,11 +124,17 @@ responsibility for the content of this report, including any errors introduced b
 # Load exported data and adapt column names to the analysis functions.
 # Returns NULL if that phase has not been exported yet.
 read_phase <- function(id) {
+  # ---- 1. Locate and read the exported CSVs ----
+  # The export script writes each experiment id to its own folder under data/raw/.
   dir <- file.path("..", "data", "raw", id)
   if (!all(file.exists(file.path(dir, c("participants.csv", "trials.csv"))))) return(NULL)
 
+  # participants.csv: one row per session (page load), with a `completed` flag.
+  # trials.csv: one row per jsPsych trial (consent, demographics, every n-back word, ...).
   participants <- read_csv(file.path(dir, "participants.csv"), show_col_types = FALSE)
   trials <- read_csv(file.path(dir, "trials.csv"), show_col_types = FALSE) |>
+    # Standardize names and types: the experiment logs the task as "nback" and stores
+    # TRUE/FALSE columns as text, so convert them to logicals for filtering and summing.
     mutate(
       task = recode(task, "nback" = "n_back"),
       practice = phase == "practice",
@@ -130,9 +144,11 @@ read_phase <- function(id) {
       correct = as.logical(correct)
     )
 
+  # errors.csv holds JavaScript errors reported from participants' browsers (may not exist).
   errors_path <- file.path(dir, "errors.csv")
   errors <- if (file.exists(errors_path)) read_csv(errors_path, show_col_types = FALSE) else tibble()
 
+  # ---- 2. Define who "completed" the study ----
   # Declining consent ends the study but still marks the participant document completed,
   # so "complete" means finished *and* consented. Participants with no consent row are
   # kept (consent is the first trial, so that only happens with missing data).
@@ -144,13 +160,19 @@ read_phase <- function(id) {
   } else character()
   complete <- participants |> filter(completed, !participant_id %in% declined)
 
+  # ---- 3. Per-participant response summaries for the exclusion checks ----
+  # Main task only: practice trials do not count toward exclusions.
   main <- trials |>
     filter(task == "n_back", practice == FALSE)
 
+  # Stop loudly rather than silently miscounting if any trial is missing these fields.
   if (anyNA(main$is_target) || anyNA(main$responded)) {
     stop("Every main-task trial needs valid is_target and responded values.")
   }
 
+  # For each participant: total key presses, number of non-target words, and number of
+  # presses on non-targets (false alarms). The false alarm rate flags someone who
+  # pressed the space bar on nearly every word instead of doing the task.
   nb <- main |>
     group_by(participant_id) |>
     summarise(
@@ -171,6 +193,8 @@ read_phase <- function(id) {
   # score reaches 80%, for at most 3 rounds, then moves everyone on to the main task.
   # A participant whose final practice_score row has passed == FALSE never passed and
   # is excluded. Phase 1 has no practice_score rows, so nobody is flagged there.
+  # Keep only each participant's last practice round (slice_max on practice_round) and
+  # flag them if that final round was still below the 80% criterion.
   practice <- trials |>
     filter(task == "practice_score")
   practice <- if (nrow(practice) > 0 && all(c("passed", "practice_round") %in% names(practice))) {
@@ -184,6 +208,10 @@ read_phase <- function(id) {
     tibble(participant_id = character(), practice_rounds = numeric(), failed_practice = logical())
   }
 
+  # ---- 4. Apply the exclusion rules ----
+  # Join the response summaries and practice result onto each completed participant and
+  # compute one TRUE/FALSE column per exclusion criterion. Participants with no main-task
+  # rows at all get 0 responses (coalesce), so they are caught by `no_response`.
   checked <- complete |>
     left_join(nb, by = "participant_id") |>
     left_join(practice, by = "participant_id") |>
@@ -204,6 +232,9 @@ read_phase <- function(id) {
   keep <- checked |>
     filter(!no_response, !(excessive_responses %in% TRUE), !failed_practice)
 
+  # ---- 5. Return every stage, so later chunks can report the funnel and exclusions ----
+  #   participants = everyone who started; complete = finished + consented;
+  #   checked = complete, with exclusion flags; keep = the analysed sample.
   list(
     participants = participants,
     declined = declined,
@@ -218,14 +249,21 @@ read_phase <- function(id) {
 # Error counts per block, averaged across blocks within each participant's
 # valence × difficulty condition.
 # The original paper does not clearly specify this aggregation step.
+# An "error" is any incorrect trial: a miss (no press on a target) or a false alarm
+# (a press on a non-target). Returns one row per participant × valence × n-back level,
+# which is the long format the ANOVA and the plot both expect.
 error_counts <- function(d) {
   d$trials |>
+    # Main n-back trials from analysed (non-excluded) participants only.
     filter(task == "n_back", practice == FALSE,
            participant_id %in% d$keep$participant_id) |>
+    # Factor levels fix the order of conditions in tables and on the x-axis.
     mutate(valence = factor(valence, levels = c("negative", "positive", "neutral")),
            n_back = factor(n_back, levels = c(1, 2, 3))) |>
+    # Step 1: count errors within each block (3 blocks per condition).
     group_by(participant_id, valence, n_back, block_id) |>
     summarise(errors = sum(correct == FALSE), .groups = "drop") |>
+    # Step 2: average those counts over the blocks in the same condition.
     group_by(participant_id, valence, n_back) |>
     summarise(errors = mean(errors), .groups = "drop")
 }
@@ -237,8 +275,11 @@ error_counts <- function(d) {
 # eta squared because it pairs with a one-sided test at alpha = .05. Uses the df given
 # (Greenhouse–Geisser corrected when the test was), so it matches the reported F test.
 partial_eta2_ci <- function(statistic, df1, df2, level = .90) {
-  tail <- (1 - level) / 2
+  tail <- (1 - level) / 2                     # e.g., .05 in each tail for a 90% CI
+  # Probability of an F at or below the observed value, for a given noncentrality.
   cdf <- function(ncp) pf(statistic, df1, df2, ncp = ncp)
+  # Search for the noncentrality that puts the observed F at the requested percentile:
+  # widen the search window until it brackets the answer, then solve with uniroot().
   find_ncp <- function(target) {
     if (cdf(0) < target) return(0)          # even ncp = 0 is too large: bound at 0
     upper <- max(10, statistic * df1 * 5)
@@ -251,15 +292,22 @@ partial_eta2_ci <- function(statistic, df1, df2, level = .90) {
 
 # Key test: valence × difficulty interaction in a 3 × 3 repeated-measures ANOVA.
 # Apply Greenhouse–Geisser only when Mauchly's test indicates violated sphericity.
+# Returns a one-row tibble (N, F, df1, df2, p, Mauchly p, correction used), or NULL if
+# the test cannot be run yet, so the report still renders with little or no data.
 interaction_test <- function(counts) {
   N <- n_distinct(counts$participant_id)
 
+  # A repeated-measures ANOVA needs at least two participants.
   if (N < 2) {
     message("ANOVA skipped: fewer than two analysed participants.")
     return(NULL)
   }
 
+  # tryCatch: any fitting problem (e.g., a participant missing a cell during piloting)
+  # becomes a message and NULL instead of stopping the whole render.
   tryCatch({
+    # Fit the 3 (valence) × 3 (n-back) within-subjects ANOVA on error counts.
+    # Fit uncorrected first; the correction is chosen below from Mauchly's test.
     fit <- afex::aov_ez(
       id = "participant_id",
       dv = "errors",
@@ -268,6 +316,8 @@ interaction_test <- function(counts) {
       anova_table = list(correction = "none", es = "none")
     )
 
+    # Mauchly's test of sphericity for the interaction term. It is unreliable (or
+    # cannot be computed) with very small samples, so only attempt it with N >= 5.
     mauchly_p <- NA_real_
     correction <- "none"
 
@@ -289,17 +339,21 @@ interaction_test <- function(counts) {
       }
     }
 
+    # Sphericity violated (p < .05) -> Greenhouse–Geisser, as in the original paper.
     if (is.finite(mauchly_p)) {
       correction <- if (mauchly_p < .05) "GG" else "none"
     } else {
       message("Mauchly's test unavailable: reporting an uncorrected pilot ANOVA.")
     }
 
+    # Re-extract the ANOVA table with the chosen correction and keep only the
+    # valence × n-back interaction row (the key test).
     tab <- as.data.frame(
       anova(fit, correction = correction, es = "none")
     )
     interaction <- tab["valence:n_back", , drop = FALSE]
 
+    # e.g., zero variance in every cell gives F = NaN; treat that as "not estimable".
     if (!is.finite(interaction[["F"]]) ||
         !is.finite(interaction[["Pr(>F)"]])) {
       message("ANOVA skipped: the interaction F statistic or p value is undefined.")
@@ -321,7 +375,8 @@ interaction_test <- function(counts) {
   })
 }
 
-# Mean error counts and ±1 SE across participants.
+# Mean error counts and ±1 SE across participants (used for the bar heights and
+# error bars in the figures). x is one condition's participant-level error counts.
 error_se <- function(x) {
   se <- sd(x) / sqrt(length(x))
   tibble(mean_errors = mean(x),
@@ -331,7 +386,10 @@ error_se <- function(x) {
 }
 
 # Side-by-side figure: supply participant-level tables from error_counts().
+# Each named argument becomes one panel, titled with its name, e.g.
+#   comparison_plot(`Phase 1` = error_counts(phase1), `Phase 2` = error_counts(phase2))
 comparison_plot <- function(...) {
+  # Drop studies with no data yet, so a missing phase simply leaves out its panel.
   studies <- list(...)
   studies <- studies[!map_lgl(studies, ~ is.null(.x) || nrow(.x) == 0)]
 
@@ -339,13 +397,19 @@ comparison_plot <- function(...) {
     return(ggplot() + labs(title = "No analysed data yet"))
   }
 
+  # Stack the studies (imap_dfr adds the argument name as `Study`), then summarise each
+  # valence × n-back cell to a mean and ±1 SE. Keeping the Study factor in argument
+  # order makes the panels appear left to right in the order given.
   df <- imap_dfr(studies, ~ mutate(.x, Study = .y)) |>
     group_by(Study, valence, n_back) |>
     summarise(error_se(errors), .groups = "drop") |>
     mutate(Study = factor(Study, levels = names(studies)))
 
+  # Same dodge for bars and error bars so each error bar sits on its own bar.
   dodge <- position_dodge(width = 0.8)
 
+  # Grouped bars: valence on the x-axis, one bar per difficulty level, one panel per
+  # study. Light-to-dark fill mirrors increasing difficulty (1-, 2-, 3-back).
   ggplot(df, aes(x = valence, y = mean_errors, fill = n_back)) +
     geom_col(position = dodge, width = 0.75) +
     geom_errorbar(aes(ymin = low, ymax = high),
@@ -361,6 +425,9 @@ comparison_plot <- function(...) {
     theme(legend.position = "top")
 }
 
+# Load both phases once, here, so every later chunk works from the same excluded data.
+# have_data / have_phase2 switch the results chunks on and off (via `eval: !expr`),
+# which is what lets the report render before either phase has been exported.
 phase1 <- read_phase(experiment_id)
 phase2 <- read_phase(experiment_id_phase2)
 have_data   <- !is.null(phase1)
@@ -371,6 +438,9 @@ have_phase2 <- !is.null(phase2)
 #| label: key-stats
 #| echo: false
 
+# Key statistics table: one row each for the original, Phase 1 and Phase 2.
+# fmt_row() turns an interaction_test() result into display text; a phase with no
+# result yet (NULL) gets a row with blank cells so the table keeps its shape.
 fmt_row <- function(study, r) {
   if (is.null(r)) {
     return(tibble(Study = study, N = "", `ANOVA comparison` = "valence * difficulty",
@@ -415,9 +485,15 @@ bind_rows(
 # This approximates the GG-corrected test, rather than the complete
 # Mauchly-based conditional-correction procedure.
 
+# Effect size: partial f² = F × df1 / df2, recovered from the published F test.
 original_effect <- original$statistic * original$df1 / original$df2
+# Greenhouse–Geisser epsilon: the uncorrected interaction df are (3-1)(3-1) = 4 and
+# 4(N - 1), so epsilon = reported df2 / (4 × (N - 1)).
 epsilon <- original$df2 / (4 * (original$N - 1))
 
+# Power for the interaction with n participants: the critical F at alpha = .05 under
+# the null, then the probability of exceeding it under the noncentral F implied by
+# the original effect (noncentrality = f² × df2).
 power_at <- function(n) {
   df1 <- 4 * epsilon
   df2 <- 4 * (n - 1) * epsilon
@@ -427,6 +503,8 @@ power_at <- function(n) {
      ncp = original_effect * df2, lower.tail = FALSE)
 }
 
+# For each target power, solve for the n at which power_at(n) equals it, and round up.
+# N per condition and N total are the same because the design is fully within-subjects.
 power_rows <- map_dfr(c(0.80, 0.90, 0.95), function(pw) {
   n <- uniroot(function(n) power_at(n) - pw,
                interval = c(2, 10000))$root
@@ -435,6 +513,7 @@ power_rows <- map_dfr(c(0.80, 0.90, 0.95), function(pw) {
          n_total = ceiling(n))
 })
 
+# Small-telescopes benchmark (2.5 × original N); computed for reference, not shown.
 two_and_half <- ceiling(2.5 * original$N)
 
 knitr::kable(power_rows,
@@ -621,6 +700,8 @@ The entire task is expected to take around 25 minutes.
 #| label: no-data-notice
 #| echo: false
 #| results: asis
+# Only shown before Phase 1 is exported: prints a warning box explaining why the
+# results sections below are empty. `results: asis` lets cat() write raw Markdown.
 if (!have_data) {
   cat(
     "::: {.callout-warning icon=false}\n",
@@ -638,7 +719,7 @@ if (!have_data) {
 #| label: phase1-data
 #| eval: !expr have_data
 # Loaded and excluded by read_phase(), under Key statistics, so Phase 1 and Phase 2 share one
-# exclusion rule.
+# exclusion rule. These short names are just shortcuts used by the Phase 1 chunks below.
 participants <- phase1$participants
 trials       <- phase1$trials
 errors       <- phase1$errors
@@ -650,6 +731,8 @@ checked      <- phase1$checked
 ```{r}
 #| label: funnel
 #| eval: !expr have_data
+# Participant funnel: stack the three nested samples with a label for each, then count.
+# The factor levels keep the steps in order, and .drop = FALSE shows a step with 0.
 funnel_levels <- c("Started", "Completed", "Passed exclusion criteria")
 bind_rows(
   participants |> mutate(step = "Started"),
@@ -667,6 +750,8 @@ bind_rows(
 #| eval: !expr have_data
 #| echo: false
 #| results: asis
+# Generated sentence summarizing the sample, followed by one sentence per exclusion
+# criterion that removed anyone (criteria that excluded nobody are not mentioned).
 cat(sprintf("Of %d participants who started, %d completed the study and %d were retained after exclusions.",
             nrow(participants), nrow(complete), nrow(keep)))
 
@@ -693,6 +778,9 @@ cat("\n")
 ```{r}
 #| label: demographics
 #| eval: !expr have_data
+# The demographics survey is saved as one JSON string per participant in `response`.
+# Parse it, then pull out age and gender (%||% NA fills in a skipped question).
+# Analysed (kept) participants only.
 demo <- trials |>
   filter(task == "demographics", participant_id %in% keep$participant_id) |>
   mutate(resp = map(response, ~ fromJSON(.x))) |>
@@ -719,6 +807,8 @@ if (nrow(demo) > 0) {
 
 # Recorded session time, including instructions and practice.
 # Assumes jsPsych's time_elapsed column is exported in milliseconds.
+# time_elapsed is cumulative from page load, so each participant's maximum value is
+# the time up to their last saved trial; divide by 60000 to convert ms to minutes.
 if ("time_elapsed" %in% names(trials)) {
   session_times <- trials |>
     mutate(elapsed_ms = suppressWarnings(as.numeric(time_elapsed))) |>
@@ -738,6 +828,7 @@ participant_times <- participants |>
   transmute(participant_id, completed = participant_id %in% complete$participant_id) |>
   left_join(session_times, by = "participant_id")
 
+# Table 1: every session with its completion status and recorded time.
 participant_times |>
   transmute(
     `Participant ID` = participant_id,
@@ -793,10 +884,13 @@ None
 ```{r}
 #| label: confirmatory
 #| eval: !expr have_data
+# Preregistered test: compute per-participant error counts for each of the nine
+# conditions, run the 3 × 3 repeated-measures ANOVA, and report the interaction.
 counts <- error_counts(phase1)
 result <- interaction_test(counts)
 
 if (!is.null(result)) {
+  # Format the numbers for display (2 decimals; p below .001 shown as "<0.001").
   result |>
     transmute(
       N,
@@ -822,10 +916,13 @@ if (!is.null(result)) {
 ### Replication assessment
 
 ```{r}
+# Compare effect sizes rather than only p values: convert each F test to partial eta
+# squared, eta² = (F × df1) / (F × df1 + df2), with a 90% CI from partial_eta2_ci().
 orig <- original
 rep  <- if (have_data) interaction_test(error_counts(phase1)) else NULL
 
 if (!is.null(rep)) {
+  # Stack original and replication, then compute and format each column per row.
   bind_rows(orig |> mutate(Study = "Original"), rep |> mutate(Study = "Phase 1: replication")) |>
     transmute(Study, N,
               `Partial eta squared` = sprintf("%.3f",
@@ -851,6 +948,8 @@ if (!is.null(rep)) {
 #| eval: !expr have_data
 #| echo: false
 #| results: asis
+# Generated summary sentences: both effect sizes with their CIs, whether the original
+# estimate falls inside the replication's CI, and whether the replication is significant.
 if (!is.null(rep)) {
   orig_effect <- (orig$statistic * orig$df1) /
     (orig$statistic * orig$df1 + orig$df2)
@@ -890,6 +989,7 @@ if (!is.null(rep)) {
 #| fig-cap: "Phase 1 replication: mean errors per block by word valence and task difficulty. Error bars indicate ±1 SE across participants."
 #| fig-width: 6
 #| fig-height: 4
+# Same layout and colours as the original Figure 2 (shown alongside) for easy comparison.
 comparison_plot(`Phase 1: replication` = error_counts(phase1))
 ```
 
@@ -901,6 +1001,8 @@ comparison_plot(`Phase 1: replication` = error_counts(phase1))
 ```{r}
 #| label: exploratory-rt
 #| eval: !expr have_data
+# Response times are only meaningful for hits (correct presses on targets): misses and
+# correct rejections have no key press, and false-alarm RTs reflect a different process.
 nb <- trials |>
   filter(task == "n_back", practice == FALSE,
          participant_id %in% keep$participant_id) |>
@@ -911,6 +1013,8 @@ nb <- trials |>
 
 if (nrow(nb) > 0) {
   nb |>
+    # Average within each participant first, so participants with more hits do not
+    # weigh more heavily, then summarise those participant means per condition.
     group_by(participant_id, valence, n_back) |>
     summarise(mean_rt = mean(rt), .groups = "drop") |>
     group_by(valence, n_back) |>
@@ -926,6 +1030,8 @@ if (nrow(nb) > 0) {
 ```{r}
 #| label: data-quality
 #| eval: !expr have_data
+# Data-quality check: list (up to 20) browser errors logged by the experiment, which
+# could indicate a participant whose task did not run as intended.
 if (nrow(errors) > 0) {
   errors |> select(any_of(c("at", "trial_index", "message"))) |> head(20) |>
     knitr::kable(caption = "JavaScript errors reported from participants' browsers.")
@@ -1013,14 +1119,18 @@ Everything not listed above is identical to Phase 1.
 ```{r}
 #| label: phase2-power
 #| eval: true
+# Planned Phase 2 sample (same as Phase 1).
 phase2_n_total <- 33
 phase2_n_per_group <- 33   # planned analysed participants per condition in Phase 2
 
+# Phase 1's observed interaction, if available, as one of the effect-size scenarios.
 p1_counts <- if (have_data) error_counts(phase1) else NULL
 p1_stats  <- if (!is.null(p1_counts)) interaction_test(p1_counts) else NULL
 
+# Partial f² from the original F test (same formula as the Phase 1 power chunk).
 original_f2 <- original$statistic * original$df1 / original$df2
 
+# Use Phase 1's effect size if it exists, otherwise fall back to the original's.
 basis <- if (!is.null(p1_stats)) {
   list(
     f2 = p1_stats$statistic * p1_stats$df1 / p1_stats$df2,
@@ -1035,6 +1145,8 @@ basis <- if (!is.null(p1_stats)) {
 # This does not simulate the conditional Mauchly/GG procedure.
 phase2_epsilon <- original$df2 / (4 * (original$N - 1))
 
+# Same power calculation as power_at() above, but with the effect size as an argument
+# so it can be evaluated for each scenario.
 phase2_power_at <- function(n, f2) {
   df1 <- 4 * phase2_epsilon
   df2 <- 4 * (n - 1) * phase2_epsilon
@@ -1044,6 +1156,7 @@ phase2_power_at <- function(n, f2) {
      ncp = f2 * df2, lower.tail = FALSE)
 }
 
+# Table 1: actual Phase 1 N next to planned Phase 2 N.
 rows <- tibble(
   Study = c(if (!is.null(p1_stats)) "Phase 1 (actual)", "Phase 2 (planned)"),
   `N analysed` = c(if (!is.null(p1_stats)) p1_stats$N, phase2_n_total)
@@ -1054,6 +1167,7 @@ knitr::kable(
   caption = "Analysed sample sizes. All participants complete all nine conditions."
 )
 
+# Table 2: power at the planned N for several plausible effect sizes.
 # Halving Cohen's f means dividing f-squared by four.
 effect_scenarios <- tibble(
   `Effect to detect` = c(
@@ -1103,6 +1217,7 @@ The confirmatory analysis for Phase 2 will be exactly the same as in Phase 1, ju
 #| echo: false
 #| eval: false
 #| results: asis
+# Warning box shown before Phase 2 is exported (currently disabled with eval: false).
 if (!have_phase2) {
   cat(
     "::: {.callout-warning icon=false}\n",
@@ -1119,12 +1234,15 @@ if (!have_phase2) {
 #| eval: !expr have_phase2
 #| results: asis
 
+# Phase 2 confirmatory analysis: the same functions as Phase 1 (error_counts() and
+# interaction_test()), applied to the Phase 2 data, reported as generated sentences.
 if (is.null(phase2)) {
   cat("No exported Phase 2 data are available yet.\n")
 } else {
   p2_counts <- error_counts(phase2)
   p2_stats  <- interaction_test(p2_counts)
 
+  # Sample funnel and the number excluded by each criterion.
   cat(sprintf(
     "Phase 2: %d started, %d completed, %d retained after exclusions.\n\n",
     nrow(phase2$participants),
@@ -1138,6 +1256,7 @@ if (is.null(phase2)) {
     sum(phase2$checked$failed_practice %in% TRUE)
   ))
 
+  # Interaction test in APA style, with partial eta squared as the effect size.
   if (!is.null(p2_stats)) {
     p_text <- if (p2_stats$p < .001) {
       "p < .001"
@@ -1157,6 +1276,7 @@ if (is.null(phase2)) {
       p2_stats$statistic, p_text, partial_eta2
     ))
 
+    # Say which degrees of freedom are reported (GG-corrected or uncorrected).
     if (!is.finite(p2_stats$mauchly_p)) {
       cat("Mauchly's test was unavailable; an uncorrected pilot ANOVA is reported.\n")
     } else {
@@ -1181,6 +1301,8 @@ if (is.null(phase2)) {
 #| eval: !expr have_phase2
 #| echo: false
 
+# Effect-size comparison across all three studies (same columns as the Phase 1
+# replication assessment table). Any study without a result yet is dropped (p2_keep).
 p2_rows <- list(
   original,
   if (have_data) interaction_test(error_counts(phase1)),
@@ -1211,13 +1333,20 @@ if (p2_keep[3]) {
 }
 ```
 
+::: {layout="[1,2]"}
+
+![Original: Kopf et al. (2013), Figure 2. Error bars indicate standard errors. Source: doi:10.1371/journal.pone.0075598.g002.](images/original-figure.png)
+
 ```{r}
 #| label: fig-phase2-comparison
 #| eval: !expr have_phase2
-#| fig-cap: "Mean errors per block by valence and difficulty. Error bars indicate ±1 SE across participants."
+#| fig-cap: "Phase 1 replication and Phase 2 extension: mean errors per block by word valence and task difficulty. Error bars indicate ±1 SE across participants."
 #| fig-width: 8
 #| fig-height: 4
 
+# Original figure on the left (narrower column), Phase 1 and Phase 2 as two panels of
+# one ggplot on the right (twice as wide), so all three studies can be compared in a row.
+# If Phase 1 has not been exported, comparison_plot() drops that panel automatically.
 if (is.null(phase2) || is.null(phase2$trials)) {
   message("No exported Phase 2 trial data are available yet.")
 } else {
@@ -1228,6 +1357,8 @@ if (is.null(phase2) || is.null(phase2$trials)) {
   )
 }
 ```
+
+:::
 
 ## Discussion
 
